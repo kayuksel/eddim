@@ -1,0 +1,12 @@
+torch>=2.1.0
+diffusers>=0.27.0
+transformers>=4.38.0
+accelerate>=0.27.0
+safetensors>=0.4.0
+sentencepiece>=0.2.0
+protobuf>=4.25.0
+clean-fid>=0.1.35
+Pillow>=10.0.0
+numpy>=1.24.0
+scipy>=1.11.0
+matplotlib>=3.7.0
