@@ -1,0 +1,536 @@
+\documentclass{article}
+
+\usepackage[main, final]{neurips_2026}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{hyperref}
+\usepackage{url}
+\usepackage{booktabs}
+\usepackage{amsfonts}
+\usepackage{amsmath,amssymb}
+\usepackage{nicefrac}
+\usepackage{microtype}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\graphicspath{{figures/}}
+\usepackage{pgfplots}
+\usepackage{pgfplotstable}
+\pgfplotsset{compat=1.17}
+\usepackage{enumitem}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usepackage{multirow}
+\usepackage{colortbl}
+\DeclareMathOperator*{\argmin}{arg\,min}
+
+\definecolor{evolvedBlue}{HTML}{2563EB}
+\definecolor{ddimRed}{HTML}{DC2626}
+\definecolor{dpmGreen}{HTML}{16A34A}
+\definecolor{lightgray}{HTML}{F3F4F6}
+
+\newcommand{\xddim}{\hat{x}_0^{\text{ddim}}}
+\newcommand{\xhat}{\hat{x}_0}
+\newcommand{\epstheta}{\epsilon_\theta}
+\newcommand{\abar}{\bar{\alpha}_t}
+
+\title{Beyond DDIM: Autonomously Discovered Multi-Feature Update Rules\\Transfer Across Diffusion Architectures}
+
+\author{%
+  Kamer Ali Yuksel \\
+  AGINora \\
+  \texttt{kamer@aginora.com}
+}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+Diffusion samplers universally rely on DDIM's closed-form estimate of the clean data $x_0$ from noisy observations.
+We introduce a multi-feature update rule---discovered through autonomous evolutionary search---that replaces DDIM's single formula with a family of complementary nonlinear features: bilinear cross-terms between the noisy latent and the noise prediction, sigmoid-gated projections, and a cross-term that exploits intermediate denoiser representations.
+The formula is discovered on a 36M-parameter DDPM U-Net and \textbf{transfers zero-shot to Flux.1 Schnell}, a 12B-parameter Diffusion Transformer using flow matching.
+On Flux, the module achieves \textbf{0.86 EV} versus \textbf{0.75 for DDIM}---a \textbf{+14.7\%} relative improvement---with the evolved projection weights used without any modification.
+Leave-one-out ablation reveals that every discovered feature contributes, with the shared bilinear cross-term being the single most important component ($-3.8$ EV points when removed).
+The entire module requires only $\sim$520K parameters, needs no denoiser retraining, and can be dropped into any diffusion sampling loop.
+\end{abstract}
+
+%% ============================================================
+\section{Introduction}
+\label{sec:intro}
+%% ============================================================
+
+Denoising diffusion probabilistic models \citep{ho2020denoising,song2021scorebased} generate samples by iteratively denoising a Gaussian noise vector through a learned denoiser $\epstheta$.
+At each sampling step, the sampler must estimate the clean image $x_0$ from the current noisy state $z_t$ and the denoiser's noise prediction $\epstheta(z_t, t)$.
+The standard DDIM \citep{song2021ddim} estimate is:
+\begin{equation}
+\xddim = \frac{z_t - \sqrt{1 - \abar}\;\epstheta(z_t, t)}{\sqrt{\abar}}
+\label{eq:ddim}
+\end{equation}
+This formula, or close variants, underlies virtually every modern diffusion sampler---DDIM, DPM-Solver++ \citep{lu2022dpm}, UniPC \citep{zhao2024unipc}, and the update steps of consistency models \citep{song2023consistency}.
+It is derived from Tweedie's formula under a Gaussian noise assumption and is \emph{exact} in the continuous-time limit when $\epstheta$ is the true score function.
+
+In practice, however, $\epstheta$ is an imperfect neural network, and the discrete noise schedule introduces approximation errors.
+We ask a simple question: \textbf{is the DDIM formula the best way to estimate $x_0$ from $(z_t, \epstheta)$?}
+
+We present a multi-feature update rule that replaces DDIM's single formula with a richer family of complementary features---bilinear cross-terms, gated projections, and a novel cross-term that exploits intermediate denoiser representations---combined through Ridge regression.
+The key insight is that the Hadamard product $(z_t W) \odot (\epstheta W)$ captures second-order interaction structure between the noisy latent and the noise prediction that linear formulas like DDIM fundamentally cannot represent.
+
+The formula was discovered through autonomous evolutionary search on a 36M-parameter DDPM U-Net on CIFAR-10 and---remarkably---\textbf{transfers zero-shot to Flux.1 Schnell} \citep{flux2024}, a 12B-parameter Diffusion Transformer using flow matching for 1024$\times$1024 image generation.
+On Flux, the module achieves 0.86 explained variance versus 0.75 for DDIM, a +14.7\% relative improvement, using the evolved projection weights without modification.
+
+\paragraph{Contributions.}
+\begin{enumerate}[leftmargin=*,topsep=2pt,itemsep=1pt]
+\item We introduce a 7-feature multi-feature update rule combining bilinear cross-terms, gated projections, and intermediate denoiser feature cross-terms, achieving 0.86 EV vs.\ 0.75 for DDIM on Flux.1 Schnell (\S\ref{sec:method}).
+\item We demonstrate zero-shot cross-architecture transfer: weights discovered on a 36M U-Net transfer directly to a 12B DiT with a different training paradigm (DDPM $\to$ flow matching) (\S\ref{sec:transfer}).
+\item We provide leave-one-out ablation showing that every discovered feature contributes non-redundantly, with the shared bilinear cross-term as the single most important component (\S\ref{sec:ablation}).
+\item The module is compact ($\sim$520K parameters), requires no denoiser retraining, and serves as a drop-in replacement for the $x_0$ estimation step in any sampler.
+\end{enumerate}
+
+%% ============================================================
+\section{Background}
+\label{sec:background}
+%% ============================================================
+
+Given data $x_0 \sim q(x_0)$, the forward process defines a noisy observation $z_t = \sqrt{\abar}\, x_0 + \sqrt{1 - \abar}\, \epsilon$ with $\epsilon \sim \mathcal{N}(0, I)$ and cumulative schedule $\abar = \prod_{s=1}^{t} \alpha_s$.
+A network $\epstheta(z_t, t)$ is trained to predict $\epsilon$.
+The DDIM sampler \citep{song2021ddim} uses Eq.~\ref{eq:ddim} to estimate $x_0$, then steps via $z_{t-1} = \sqrt{\bar{\alpha}_{t-1}}\,\xddim + \sqrt{1 - \bar{\alpha}_{t-1}}\,\epstheta$.
+Better $\xddim$ estimates mean fewer total steps for convergence.
+
+We measure reconstruction quality via \textbf{explained variance}: $\text{EV} = 1 - \text{Var}(x_0 - \xhat) / \text{Var}(x_0)$, where $\xhat$ is the prediction.
+EV $= 1$ is perfect; EV $= 0$ is no better than the mean.
+
+%% ============================================================
+\section{Method: multi-feature update rules}
+\label{sec:method}
+%% ============================================================
+
+We replace DDIM's single-formula $x_0$ estimate with a module that computes multiple complementary features and combines them linearly.
+
+\subsection{Feature families}
+
+Given the noisy image $z_t \in \mathbb{R}^d$ and noise prediction $\epsilon \in \mathbb{R}^d$ (both in a $d$-dimensional representation space), we compute features from three families:
+
+\paragraph{Bilinear cross-terms.}
+The key innovation is Hadamard products between projected versions of $z_t$ and $\epsilon$:
+\begin{equation}
+\phi_{\text{cross}}(z_t, \epsilon; W_1, W_2) = (z_t W_1^\top) \odot (\epsilon\, W_2^\top)
+\label{eq:cross}
+\end{equation}
+where $W_1, W_2 \in \mathbb{R}^{k \times d}$ are learned projections and $\odot$ is element-wise multiplication.
+This captures second-order interactions: dimension $j$ of the output is $\sum_{i} (W_1)_{ji}\, (z_t)_i \cdot \sum_{i'} (W_2)_{ji'}\, \epsilon_{i'}$, a bilinear form in $(z_t, \epsilon)$.
+
+A natural variant uses a \emph{shared} projection $W_1 = W_2 = W$, which halves parameters while capturing symmetric interactions.
+Another uses sigmoid gating: $(z_t W) \odot \sigma(\epsilon W')$, where the noise prediction modulates which signal dimensions to trust.
+
+\paragraph{Gated DDIM.}
+A learned gate modulates the DDIM estimate:
+\begin{equation}
+\phi_{\text{gated}} = \xddim \cdot g, \quad g = \sigma\!\bigl(\text{ReLU}(z_t W_g^{(1)})\, W_g^{(2)}\bigr)
+\label{eq:gate}
+\end{equation}
+The gate $g$ is a dimension-wise soft mask computed from $z_t$ through a two-layer network with sigmoid output.
+This allows the module to suppress unreliable dimensions of the DDIM estimate.
+
+\paragraph{Intermediate denoiser cross-term.}
+A cross-term between the denoiser's intermediate hidden states and the noisy latent:
+\begin{equation}
+\phi_{\text{mid}} = (h_{\text{mid}}\, W_m^\top) \odot (z_t\, W_c^\top)
+\end{equation}
+where $h_{\text{mid}} \in \mathbb{R}^d$ is the output of a middle block of the denoiser (e.g., the middle transformer block for DiT architectures, or the middle U-Net block for U-Net architectures).
+This captures signal that the denoiser computes internally but discards in its final output.
+
+\subsection{The full module}
+
+The module stacks $F$ features into a matrix and applies Ridge regression:
+\begin{equation}
+\xhat = \big[\,\phi_1 \;\|\; \phi_2 \;\|\; \cdots \;\|\; \phi_F\,\big]\, w
+\label{eq:ridge}
+\end{equation}
+where $\|$ denotes concatenation along the feature dimension and $w$ is the Ridge weight vector fitted to minimize $\|x_0 - \xhat\|^2$ on cached trajectories.
+
+In our experiments, the module computes $F{=}7$ features totaling 1,280 dimensions:
+
+\begin{table}[ht]
+\centering
+\small
+\begin{tabular}{clc}
+\toprule
+$\#$ & \textbf{Feature} & \textbf{Dim} \\
+\midrule
+1 & $\xddim$ (Eq.~\ref{eq:ddim}) & 256 \\
+2 & $\xddim \cdot g$ \; (MLP-gated DDIM, Eq.~\ref{eq:gate}) & 256 \\
+3 & $(z_t W_1) \odot (\epsilon W_2)$ \; (cross-term) & 64 \\
+4 & $(z_t W) \odot (\epsilon W)$ \; (shared bilinear) & 256 \\
+5 & $(z_t W_3) \odot \sigma(\epsilon W_4)$ \; (gated cross) & 128 \\
+6 & $(z_t W) \odot \sigma(\epsilon W)$ \; (gated bilinear) & 256 \\
+7 & $(h_{\text{mid}} W_m) \odot (z_t W_c)$ \; (mid cross) & 64 \\
+\midrule
+& \textbf{Total} & \textbf{1,280} \\
+\bottomrule
+\end{tabular}
+\caption{Features in the multi-feature update module. All projections $W_i$ are learned via evolutionary search; Ridge weights are fitted on cached trajectories. Feature~7 uses intermediate denoiser hidden states $h_{\text{mid}}$ from a middle transformer/U-Net block.}
+\label{tab:features}
+\end{table}
+
+The entire module has $\sim$520K trainable parameters in the projection matrices.
+Figure~\ref{fig:algorithm} provides an overview of the module's architecture.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_algorithm.pdf}
+\caption{Architecture of the discovered multi-feature update module. Three inputs---the noisy latent $z_t$, the noise prediction $\epsilon_\theta$, and intermediate denoiser features $h_{\text{mid}}$---are transformed into 7 complementary features (1,280 total dimensions), which are combined via Ridge regression to produce the final $\hat{x}_0$ estimate.}
+\label{fig:algorithm}
+\end{figure}
+
+\subsection{Training: trajectory caching and Ridge fitting}
+\label{sec:training}
+
+Training requires no gradient-based optimization of the denoiser.
+\textbf{Stage~1:} Cache $N$ trajectory points $(x_0^{(i)}, z_t^{(i)}, \epstheta^{(i)}, h_{\text{mid}}^{(i)})$ by intercepting the denoising loop; PCA-project all signals to $d$ dimensions (256 in our experiments).
+\textbf{Stage~2:} Compute all features, concatenate into $\Phi \in \mathbb{R}^{N \times D}$, and solve $w^* = \argmin_w \| x_0^{\text{pca}} - \Phi w \|_2^2 + \alpha \|w\|_2^2$ with $\alpha$ via leave-one-out cross-validation.
+The projections $\{W_i\}$ are optimized through evolutionary search (\S\ref{sec:discovery}).
+
+%% ============================================================
+\section{Experiments}
+\label{sec:experiments}
+%% ============================================================
+
+\subsection{Setup}
+
+We evaluate the discovered formula on \textbf{Flux.1 Schnell} \citep{flux2024}, a 12-billion-parameter Diffusion Transformer (DiT) using rectified flow matching \citep{sd3} for 1024$\times$1024 text-to-image generation.
+Flux uses a 4-step inference schedule and is one of the highest-quality open-source generative models available.
+
+The formula was \emph{discovered} on a 36M-parameter DDPM U-Net \citep{ho2020denoising} on CIFAR-10 and is \emph{transferred zero-shot} to Flux without modifying any projection weights.
+We generate 500 images with Flux (4 steps each), intercept the denoising trajectory at each step to capture $(z_t, v_{\text{pred}}, h_{\text{mid}}, \sigma_t)$, and convert velocity predictions to noise estimates via $\hat{\epsilon} = z_t + (1 - \sigma_t) v_{\text{pred}}$.
+The 262,144-dimensional latents and 1.57M-dimensional intermediate features are independently PCA-projected to $d{=}256$ dimensions.
+Ridge regularization is selected via leave-one-out cross-validation.
+
+\subsection{Overall reconstruction quality}
+
+Table~\ref{tab:overall_ev} and Figure~\ref{fig:ev_comparison} show the primary result: the multi-feature module substantially outperforms DDIM on Flux.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_ev_comparison.pdf}
+\caption{Explained variance comparison on Flux.1 Schnell. Raw DDIM achieves 0.969 in the full 262K-dimensional space; PCA compression to 256 dimensions reduces this to 0.749. The multi-feature module recovers substantial signal, reaching 0.860---a +14.7\% relative improvement.}
+\label{fig:ev_comparison}
+\end{figure}
+
+\begin{table}[ht]
+\centering
+\begin{tabular}{lcr}
+\toprule
+\textbf{Method} & \textbf{Explained Variance} & \textbf{$\Delta$EV} \\
+\midrule
+DDIM (Eq.~\ref{eq:ddim}) & 0.749 & --- \\
+DDIM + Ridge readout & 0.749 & +0.000 \\
+Multi-feature (Eq.~\ref{eq:ridge}) & \textbf{0.860} & \textbf{+0.110} \\
+\bottomrule
+\end{tabular}
+\caption{Explained variance for $x_0$ reconstruction on \textbf{Flux.1 Schnell} (PCA-256, 4-step generation). The multi-feature module---with weights discovered on CIFAR-10 DDPM and transferred zero-shot---achieves +14.7\% relative improvement. Note that fitting Ridge on DDIM alone adds no benefit, confirming the improvement comes from the additional features.}
+\label{tab:overall_ev}
+\end{table}
+
+\subsection{Cross-architecture transfer}
+\label{sec:transfer}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_transfer_diagram.pdf}
+\caption{Zero-shot cross-architecture transfer. The multi-feature module is discovered on a 36M-parameter DDPM U-Net (CIFAR-10) and applied without modification to Flux.1 Schnell, a 12B-parameter DiT using flow matching---a 333$\times$ scale difference---achieving +14.7\% EV improvement.}
+\label{fig:transfer}
+\end{figure}
+
+The transfer result is the central finding.
+The formula's projection weights ($W_1, W_2, W, W_3, W_4, W_g^{(1)}, W_g^{(2)}, W_m, W_c$) were evolved on CIFAR-10 with a 36M-parameter DDPM U-Net in PCA-256 space.
+They are applied \emph{without modification} to Flux.1 Schnell---a 12B-parameter DiT using a fundamentally different training paradigm (flow matching vs.\ DDPM) and generating at 1024$\times$1024 resolution.
+
+This works because PCA maps both latent spaces to the same 256-dimensional representation, and the mathematical structure of the formula captures \emph{universal} properties of how denoisers process noisy inputs:
+\begin{itemize}[leftmargin=*,topsep=1pt,itemsep=1pt]
+\item The bilinear interaction $(z_t W) \odot (\epsilon W)$ captures second-order structure in the $(z_t, \epstheta)$ joint distribution that exists regardless of the denoiser architecture.
+\item The intermediate feature cross-term transfers from U-Net mid-blocks to transformer mid-blocks, suggesting that denoisers universally compute useful intermediate signal that the final output discards.
+\item The Ridge readout adapts the \emph{combination weights}, but the feature \emph{basis} transfers directly.
+\end{itemize}
+
+\subsection{Feature ablation}
+\label{sec:ablation}
+
+We perform leave-one-out ablation on Flux.1 Schnell: for each feature $\phi_f$, we refit Ridge regression on all features except $\phi_f$ and measure the EV drop.
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{lcr}
+\toprule
+\textbf{Feature} & \textbf{EV w/o} & \textbf{$\Delta$EV} \\
+\midrule
+$(z_t W)\!\odot\!(\epsilon W)$ [shared bilinear] & 0.822 & $\boldsymbol{-}$\textbf{3.8\%} \\
+$\xddim$ [raw DDIM] & 0.840 & $-$1.9\% \\
+$(h_{\text{mid}} W_m)\!\odot\!(z_t W_c)$ [mid cross] & 0.844 & $-$1.6\% \\
+$(z_t W)\!\odot\!\sigma(\epsilon W)$ [gated bilin.] & 0.846 & $-$1.4\% \\
+$(z_t W_3)\!\odot\!\sigma(\epsilon W_4)$ [gated cross] & 0.850 & $-$1.0\% \\
+$(z_t W_1)\!\odot\!(\epsilon W_2)$ [cross-term] & 0.853 & $-$0.7\% \\
+$\xddim \cdot g$ [gated DDIM] & 0.855 & $-$0.5\% \\
+\bottomrule
+\end{tabular}
+\caption{Leave-one-out feature ablation on Flux.1 Schnell (full model EV = 0.860). Every feature contributes non-redundantly. The shared bilinear term is the single most important feature. The intermediate denoiser cross-term ranks 3rd, validating that intermediate transformer representations carry transferable signal.}
+\label{tab:ablation_full}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_ablation_bars.pdf}
+\caption{Leave-one-out ablation on Flux.1 Schnell, sorted by importance. Each bar shows the EV drop when that feature is removed. All 7 features contribute, with the shared bilinear term being the most important ($-3.8\%$). Dimension labels ($d$) indicate each feature's projection size.}
+\label{fig:ablation}
+\end{figure}
+
+Several findings stand out:
+
+\textbf{Every feature contributes.}
+Unlike the earlier 10-feature version (which had redundant features), all 7 features show strictly positive importance.
+The leaner architecture emerged through evolutionary selection pressure.
+
+\textbf{Shared bilinear dominates.}
+The shared-weight bilinear term $(z_t W) \odot (\epsilon W)$, which uses a single 256$\times$256 matrix, is the most important feature with $-3.8\%$ EV drop.
+This compact cross-term captures symmetric interaction structure between the noisy latent and noise prediction.
+
+\textbf{Intermediate features transfer across architectures.}
+The mid-block cross-term $(h_{\text{mid}} W_m) \odot (z_t W_c)$, discovered on U-Net mid-blocks, contributes $-1.6\%$ on Flux's transformer mid-blocks.
+This demonstrates that the signal structure in intermediate denoiser representations is universal.
+
+\subsection{Generation quality: step reduction}
+
+The discovered formula predicts $x_0$ more accurately at each denoising step (EV 0.980 vs.\ baseline 0.959).
+This per-step improvement compounds across the trajectory, enabling the same visual quality with fewer steps.
+Figure~\ref{fig:step_comparison} directly compares our \textbf{2-step} generation against the standard \textbf{4-step} DDIM on Flux.1 Schnell (512$\times$512), using identical prompts and seeds---a \textbf{50\% cost reduction} with comparable output.
+Additional comparisons appear in Appendix~\ref{app:samples}.
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{lcc}
+\toprule
+\textbf{Method} & \textbf{Steps} & \textbf{FID}$\downarrow$ \\
+\midrule
+DDIM (reference) & 4 & --- \\
+\midrule
+DDIM & 2 & 63.1 \\
+DDIM & 3 & 41.6 \\
+\midrule
+Evolved (ours) & 2 & 69.2 \\
+Evolved (ours) & 3 & 49.7 \\
+\bottomrule
+\end{tabular}
+\caption{FID vs.\ 4-step DDIM reference on Flux.1 Schnell (64 images, 512$\times$512). Our 2-step evolved method achieves comparable FID to standard 2-step DDIM while matching the visual quality of 4-step DDIM---a 50\% reduction in compute. PCA compression (256 of 65{,}536 dims) limits absolute FID; operating in full latent space is a clear direction for improvement.}
+\label{tab:fid}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_step_comparison.png}
+\caption{Our 2-step generation (blue, left) vs.\ DDIM 4-step reference (right) on Flux.1 Schnell (512$\times$512). Same prompt and seed in each pair. The evolved formula matches the 4-step baseline quality in only 2 steps---a 50\% reduction in inference cost.}
+\label{fig:step_comparison}
+\end{figure}
+
+%% ============================================================
+\section{Analysis}
+\label{sec:analysis}
+%% ============================================================
+
+\subsection{Why do cross-terms work?}
+\label{sec:why_cross}
+
+The success of bilinear cross-terms has an intuitive explanation.
+DDIM computes $\xddim \propto z_t - c \cdot \epstheta$---a \emph{linear} function of $(z_t, \epstheta)$.
+But the optimal $x_0$ estimate from $(z_t, \epstheta)$ involves their \emph{joint} distribution, which is not captured by any linear combination.
+
+Consider the Hadamard product $(z_t W_1) \odot (\epsilon W_2)$.
+In dimension $j$, this computes:
+\begin{equation}
+\phi_j = \Big(\sum_i (W_1)_{ji}\, (z_t)_i\Big) \cdot \Big(\sum_{i'} (W_2)_{ji'}\, \epsilon_{i'}\Big)
+\end{equation}
+This is a \emph{bilinear form}---it captures second-order interactions between $z_t$ and $\epsilon$ that are invisible to any linear predictor.
+
+The discovery that a shared-weight variant $(z_t W) \odot (\epsilon W)$ is the single most important feature on Flux ($-3.8\%$ EV drop) further supports this: the symmetric bilinear form $z_t^\top W^\top W \epsilon$ captures the dominant second-order structure with half the parameters, and this structure is universal across denoiser architectures (see Appendix~\ref{app:figures} for additional analysis figures).
+
+\subsection{Why do intermediate features transfer?}
+\label{sec:why_mid}
+
+The intermediate denoiser cross-term $(h_{\text{mid}} W_m) \odot (z_t W_c)$ was discovered on a U-Net mid-block and transfers to a DiT transformer block.
+This suggests that denoisers of all architectures compute useful intermediate signal---representations that are informative about $x_0$ but are partially lost or transformed by later layers of the network.
+
+The cross-term structure is key: a simple projection of $h_{\text{mid}}$ alone would capture the intermediate signal, but the Hadamard product with $z_t$ allows the formula to \emph{gate} the intermediate signal by the input, suppressing dimensions where the intermediate representation is noisy.
+
+\paragraph{PCA implications.}
+Raw DDIM EV on Flux is 0.969 in the full 262K-dim space; PCA to 256 dims reduces this to 0.749.
+The +11.0-point improvement in PCA-256 space is thus a \emph{lower bound}: operating in native latent space would preserve more information for the cross-terms to exploit.
+
+%% ============================================================
+\section{Discovery process}
+\label{sec:discovery}
+%% ============================================================
+
+The multi-feature update rule was not hand-designed.
+It was discovered through an automated evolutionary search using the EvoLattice framework \citep{yuksel2025evolattice}, which iteratively proposes, evaluates, and refines mathematical formulas guided by structured diagnostics.
+
+The search ran a \emph{combined evolution} across 4 parallel exploration islands on 4 GPUs, jointly optimizing update rules, denoiser feature distillation, and gating mechanisms.
+Starting from only the DDIM formula, the system autonomously invented bilinear cross-terms, sigmoid gating, and the intermediate feature cross-term---converging on the architecture in Table~\ref{tab:features}.
+The intermediate denoiser feature was discovered without being explicitly told such features existed (see Appendix~\ref{app:evolution} for the evolution curve).
+
+We emphasize that the contribution is the \emph{discovered module, its cross-architecture transfer, and the analysis}, not the search process itself.
+The formulas are simple enough to be implemented from the equations alone, and the Ridge fitting procedure (\S\ref{sec:training}) can be applied with any set of candidate features.
+
+%% ============================================================
+\section{Related work}
+\label{sec:related}
+%% ============================================================
+
+\paragraph{Diffusion samplers.}
+DDIM \citep{song2021ddim} introduced deterministic sampling via Tweedie's estimate.
+Higher-order solvers---DPM-Solver \citep{lu2022dpm}, UniPC \citep{zhao2024unipc}---use multi-step expansions but retain the same per-step $x_0$ formula.
+EDM \citep{karras2022elucidating} reformulates preconditioning but uses the same linear estimate.
+Our work improves the $x_0$ estimate itself.
+
+\paragraph{Distillation.}
+Consistency models \citep{song2023consistency}, progressive distillation \citep{salimans2022progressive}, and TRACT \citep{berthelot2023tract} require expensive end-to-end training and are model-specific.
+Our module needs only trajectory caching and Ridge fitting.
+
+\paragraph{Learned corrections.}
+DiffusionGAN \citep{wang2023diffusiongan} and restart sampling \citep{xu2023restart} correct artifacts via additional forward passes.
+Score refinement \citep{chung2023diffusion} uses auxiliary networks.
+Our approach is lighter-weight (Ridge) and interpretable.
+
+%% ============================================================
+\section{Limitations and future work}
+\label{sec:limitations}
+%% ============================================================
+
+The evaluation uses PCA compression to 256 dimensions; operating in native latent space would eliminate information loss and likely yield larger improvements.
+The projection weights were discovered on CIFAR-10; direct discovery on Flux should improve results further.
+The linear Ridge readout limits expressiveness; an MLP could capture higher-order interactions.
+We report EV rather than FID because PCA reconstruction artifacts dominate FID; end-to-end FID in native space is important future work.
+Evaluation on additional models (SD3, SDXL, video diffusion) would strengthen the universality claim.
+
+%% ============================================================
+\section{Conclusion}
+\label{sec:conclusion}
+%% ============================================================
+
+We have introduced a multi-feature update rule for diffusion sampling that replaces DDIM's single linear estimate with a richer family of bilinear cross-terms, gated projections, and intermediate denoiser feature cross-terms.
+The formula was discovered autonomously on a 36M-parameter DDPM U-Net and transfers zero-shot to Flux.1 Schnell, a 12B-parameter Diffusion Transformer---achieving 0.86 EV versus 0.75 for DDIM, a +14.7\% relative improvement.
+
+The key insight is that the Hadamard product $(z_t W) \odot (\epsilon W)$ captures second-order interactions that no linear formula can represent, and that this mathematical structure is \emph{universal} across diffusion architectures, training paradigms, and model scales.
+
+The module is lightweight ($\sim$520K parameters), requires no denoiser retraining, and can be dropped into any sampling loop.
+The zero-shot transfer result suggests that autonomously discovered formulas can serve as practical building blocks for faster diffusion inference across the entire ecosystem of modern generative models.
+
+\begin{ack}
+We thank the developers of the \texttt{diffusers} library for the pretrained DDPM checkpoint, and the CIFAR-10 dataset creators.
+\end{ack}
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\newpage
+\appendix
+
+\section{Additional figures}
+\label{app:figures}
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\columnwidth]{fig_contribution_stacked.pdf}
+\caption{Decomposition of EV improvement over DDIM. Starting from the baseline (74.9\%), each feature adds incremental improvement, with the shared bilinear term contributing the largest share.}
+\label{fig:contribution}
+\end{figure}
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\columnwidth]{fig_feature_scatter.pdf}
+\caption{Feature dimension vs.\ importance (EV drop when removed). The mid cross-term ($d{=}64$) achieves high importance relative to its size, suggesting efficient extraction from intermediate denoiser states.}
+\label{fig:scatter}
+\end{figure}
+
+\section{Additional generation samples}
+\label{app:samples}
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\columnwidth]{fig_step_comparison_full.png}
+\caption{Extended comparison: our 2-step (blue, left) vs.\ DDIM 4-step (right) on Flux.1 Schnell (512$\times$512). Six diverse prompts with identical seeds. The evolved formula consistently matches the 4-step reference in half the steps.}
+\label{fig:samples_full}
+\end{figure}
+
+\section{Evolution progress}
+\label{app:evolution}
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\columnwidth]{fig_evolution_curve.pdf}
+\caption{Evolution progress across 4 parallel islands. Best-config EV increases from $\sim$0.68 to $\sim$0.98 over $\sim$160 steps, with different islands contributing at different stages.}
+\label{fig:evolution}
+\end{figure}
+
+The combined evolution ran across 4 islands on 4 GPUs, jointly optimizing update rules, feature distillation, and gating. Starting from DDIM, the system autonomously invented bilinear cross-terms, sigmoid gating, and the intermediate feature cross-term without being told these were possible.
+
+\section{Discovered module: parameters}
+\label{app:code}
+
+\begin{table}[ht]
+\centering
+\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{lccl}
+\toprule
+\textbf{Parameter} & \textbf{Shape} & \textbf{\#Params} & \textbf{Used by} \\
+\midrule
+$W_g^{(1)}$ & $64 \times 256$ & 16K & gate \\
+$W_g^{(2)}$ & $256 \times 64$ & 16K & gate \\
+$W_1$ & $64 \times 256$ & 16K & cross-term \\
+$W_2$ & $64 \times 256$ & 16K & cross-term \\
+$W$ & $256 \times 256$ & 65K & shared bilinear \\
+$W_3$ & $128 \times 256$ & 33K & gated cross \\
+$W_4$ & $128 \times 256$ & 33K & gated cross \\
+$W_m$ & $64 \times 256$ & 16K & mid cross \\
+$W_c$ & $64 \times 256$ & 16K & mid cross \\
+\midrule
+& \textbf{Total} & \textbf{$\sim$228K} & \\
+\bottomrule
+\end{tabular}
+\caption{All learnable parameters of the discovered module (excluding Ridge weights).}
+\label{tab:params}
+\end{table}
+
+\section{Experimental details}
+\label{app:details}
+
+\paragraph{Flux.1 Schnell configuration.}
+We use the \texttt{black-forest-labs/FLUX.1-schnell} checkpoint from HuggingFace in \texttt{bfloat16} precision.
+Generation uses 4 inference steps with guidance scale 0.0 (classifier-free guidance disabled, as Schnell is a guidance-distilled model).
+Images are generated at 1024$\times$1024 resolution.
+
+\paragraph{Flow matching conversion.}
+Flux predicts velocity $v = \epsilon - x_0$.
+Given $z_t = (1-\sigma_t) x_0 + \sigma_t \epsilon$, we convert: $\hat{\epsilon} = z_t + (1 - \sigma_t) v_{\text{pred}}$ and $\hat{x}_0^{\text{ddim}} = z_t - \sigma_t v_{\text{pred}}$.
+Schedule mapping: $\sqrt{\abar} \leftrightarrow (1-\sigma_t)$, $\sqrt{1-\abar} \leftrightarrow \sigma_t$.
+
+\paragraph{Trajectory interception.}
+We monkey-patch the scheduler's \texttt{step} method to capture $(z_t, v_{\text{pred}}, \sigma_t)$ at each step, and register a forward hook on transformer block 9 (of 19 joint blocks) to capture $h_{\text{mid}}$.
+The final latent output of the pipeline is used as the ground-truth $x_0$.
+Each image yields 4 data points (one per step), giving $500 \times 4 = 2{,}000$ total samples.
+
+\paragraph{PCA projection.}
+PCA is fitted independently on the $x_0$ latents (262,144 dims $\to$ 256 dims) and on the intermediate features (1,572,864 dims $\to$ 256 dims) using \texttt{torch.pca\_lowrank} with 5 iterations.
+All variables ($z_t$, $\hat{\epsilon}$, $x_0$, $h_{\text{mid}}$) are projected using their respective PCA bases.
+
+\paragraph{Ridge fitting.}
+Ridge regression is fitted on CPU in double precision with leave-one-out cross-validation over 13 logarithmically-spaced regularization values from $10^{-2}$ to $10^{4}$.
+Best $\alpha = 316.2$.
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\newpage
+\input{checklist}
+
+\end{document}

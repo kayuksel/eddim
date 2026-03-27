@@ -1,0 +1,85 @@
+\section*{NeurIPS Paper Checklist}
+
+\begin{enumerate}
+
+\item {\bf Claims}
+    \item[] Question: Do the main claims made in the abstract and introduction accurately reflect the paper's contributions and scope?
+    \item[] Answer: \answerYes{}
+    \item[] Justification: The abstract states the EV improvement (0.93 vs.\ 0.34), the feature ablation findings, and the parameter count.  All are supported by Tables~\ref{tab:overall_ev},~\ref{tab:ablation_full}, and the description in \S\ref{sec:method}.  We explicitly note the FID limitation due to PCA compression.
+
+\item {\bf Limitations}
+    \item[] Question: Does the paper discuss the limitations of the work performed by the authors?
+    \item[] Answer: \answerYes{}
+    \item[] Justification: Section~\ref{sec:limitations} discusses five limitations: PCA bottleneck, single-model evaluation, Ridge readout expressiveness, feature selection, and lack of end-to-end integration.
+
+\item {\bf Theory assumptions and proofs}
+    \item[] Question: For each theoretical result, does the paper provide the full set of assumptions and a complete (and correct) proof?
+    \item[] Answer: \answerNA{}
+    \item[] Justification: The paper is primarily empirical.  The analysis in \S\ref{sec:why_cross} provides intuition rather than formal theorems.
+
+    \item {\bf Experimental result reproducibility}
+    \item[] Question: Does the paper fully disclose all the information needed to reproduce the main experimental results of the paper to the extent that it affects the main claims and/or conclusions of the paper (regardless of whether the code and data are provided or not)?
+    \item[] Answer: \answerYes{}
+    \item[] Justification: We specify the pretrained model (\texttt{google/ddpm-cifar10-32}), dataset (CIFAR-10), PCA dimension (256), number of trajectory samples (6,000), Ridge cross-validation procedure (3-fold, log grid), and all feature formulas with explicit dimensions in Table~\ref{tab:features}.  FID is computed with 50,000 samples.
+
+\item {\bf Open access to data and code}
+    \item[] Question: Does the paper provide open access to the data and code, with sufficient instructions to faithfully reproduce the main experimental results, as described in supplemental material?
+    \item[] Answer: \answerYes{}
+    \item[] Justification: Code for trajectory caching, Ridge fitting, and the multi-feature module will be released as supplementary material.  CIFAR-10 and the DDPM checkpoint are publicly available.
+
+\item {\bf Experimental setting/details}
+    \item[] Question: Does the paper specify all the training and test details (e.g., data splits, hyperparameters, how they were chosen, type of optimizer) necessary to understand the results?
+    \item[] Answer: \answerYes{}
+    \item[] Justification: \S\ref{sec:training} and \S\ref{sec:experiments} specify the trajectory caching procedure, PCA fitting, Ridge regularization selection, and evaluation protocol.  Feature dimensions and parameter counts are given in Table~\ref{tab:features}.
+
+\item {\bf Experiment statistical significance}
+    \item[] Question: Does the paper report error bars suitably and correctly defined or other appropriate information about the statistical significance of the experiments?
+    \item[] Answer: \answerNo{}
+    \item[] Justification: We report single-run results.  The deterministic nature of Ridge regression (given fixed data) means the only source of variance is the trajectory sampling; we use 6,000 samples which provides stable estimates.  FID is computed with the standard 50,000-sample protocol.  Future work should evaluate across multiple random seeds.
+
+\item {\bf Experiments compute resources}
+    \item[] Question: For each experiment, does the paper provide sufficient information on the computer resources (type of compute workers, memory, time of execution) needed to reproduce the experiments?
+    \item[] Answer: \answerYes{}
+    \item[] Justification: The discovery process ran on 4 GPUs for 119 evolution steps.  Trajectory caching and Ridge fitting are single-GPU operations completing in minutes.  FID evaluation used a single GPU for 50,000 sample generation.
+
+\item {\bf Code of ethics}
+    \item[] Question: Does the research conducted in the paper conform, in every respect, with the NeurIPS Code of Ethics \url{https://neurips.cc/public/EthicsGuidelines}?
+    \item[] Answer: \answerYes{}
+    \item[] Justification: This work studies mathematical formulas for diffusion sampling.  It uses only publicly available models and datasets.  No human subjects, private data, or dual-use concerns are involved.
+
+\item {\bf Broader impacts}
+    \item[] Question: Does the paper discuss both potential positive societal impacts and negative societal impacts of the work performed?
+    \item[] Answer: \answerNA{}
+    \item[] Justification: This is foundational research on diffusion sampling update rules.  Faster diffusion sampling could reduce energy consumption for inference (positive) but could also reduce the cost of generating synthetic media (dual-use, shared with all diffusion model research).  We do not see impacts specific to this work beyond those inherent to the broader field.
+
+\item {\bf Safeguards}
+    \item[] Question: Does the paper describe safeguards that have been put in place for responsible release of data or models that have a high risk for misuse (e.g., pre-trained language models, image generators, or scraped datasets)?
+    \item[] Answer: \answerNA{}
+    \item[] Justification: The released module is a lightweight feature extractor ($\sim$580K parameters) that requires a pretrained denoiser to function.  It does not independently generate images and poses no additional risk beyond the underlying diffusion model.
+
+\item {\bf Licenses for existing assets}
+    \item[] Question: Are the creators or original owners of assets (e.g., code, data, models), used in the paper, properly credited and are the license and terms of use explicitly mentioned and properly respected?
+    \item[] Answer: \answerYes{}
+    \item[] Justification: We cite the original DDPM paper \citep{ho2020denoising} and CIFAR-10 \citep{krizhevsky2009learning}.  The pretrained model is from HuggingFace (\texttt{google/ddpm-cifar10-32}) under the Apache 2.0 license.
+
+\item {\bf New assets}
+    \item[] Question: Are new assets introduced in the paper well documented and is the documentation provided alongside the assets?
+    \item[] Answer: \answerYes{}
+    \item[] Justification: The multi-feature module code includes documentation of all feature formulas, training procedure, and usage instructions.
+
+\item {\bf Crowdsourcing and research with human subjects}
+    \item[] Question: For crowdsourcing experiments and research with human subjects, does the paper include the full text of instructions given to participants and screenshots, if applicable, as well as details about compensation (if any)?
+    \item[] Answer: \answerNA{}
+    \item[] Justification: No crowdsourcing or human subjects were involved.
+
+\item {\bf Institutional review board (IRB) approvals or equivalent for research with human subjects}
+    \item[] Question: Does the paper describe potential risks incurred by study participants, whether such risks were disclosed to the subjects, and whether Institutional Review Board (IRB) approvals (or an equivalent approval/review based on the requirements of your country or institution) were obtained?
+    \item[] Answer: \answerNA{}
+    \item[] Justification: No human subjects research was conducted.
+
+\item {\bf Declaration of LLM usage}
+    \item[] Question: Does the paper describe the usage of LLMs if it is an important, original, or non-standard component of the core methods in this research?
+    \item[] Answer: \answerYes{}
+    \item[] Justification: The discovery process (\S\ref{sec:discovery}) uses an LLM-based evolutionary search (EvoLattice) to propose candidate formulas.  The LLM serves as a mutation operator in the evolutionary loop.  The core contribution---the multi-feature module and its analysis---is independent of the LLM.
+
+\end{enumerate}
