@@ -136,7 +136,7 @@ transfer zero-shot to a 12B DiT.
 @article{yuksel2026beyond,
   title={Beyond DDIM: Autonomously Discovered Multi-Feature Update Rules
          Transfer Across Diffusion Architectures},
-  author={Yuksel, Kamer Ali},
+  author={Anonymous},
   year={2026}
 }
 ```
