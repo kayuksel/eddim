@@ -130,17 +130,6 @@ linear formula fundamentally cannot represent. This mathematical structure is
 **universal** across denoiser architectures—weights discovered on a 36M U-Net
 transfer zero-shot to a 12B DiT.
 
-## Citation
-
-```bibtex
-@article{yuksel2026beyond,
-  title={Beyond DDIM: Autonomously Discovered Multi-Feature Update Rules
-         Transfer Across Diffusion Architectures},
-  author={Anonymous},
-  year={2026}
-}
-```
-
 ## License
 
 MIT License. See [LICENSE](LICENSE).
